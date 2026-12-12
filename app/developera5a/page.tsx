@@ -414,10 +414,20 @@ export default function DeveloperCampaignHQ() {
   // Live Pacing & Progress State
   const [broadcastProgress, setBroadcastProgress] = useState<{ current: number; total: number; percent: number; currentContact?: string } | null>(null);
 
+  const warmMediaCacheIfNeeded = async (mediaUrl?: string) => {
+    if (!mediaUrl || !mediaUrl.includes('/api/media?id=')) return;
+    try {
+      const parsed = new URL(mediaUrl);
+      await fetch(`${parsed.pathname}${parsed.search}`);
+    } catch {
+      // Best-effort pre-warm so recipient #1 hits warm cache
+    }
+  };
+
   const explainMetaError = (errStr?: string) => {
     if (!errStr) return 'Unknown error occurred during delivery.';
     if (errStr.includes('131053') || errStr.toLowerCase().includes('media upload error')) {
-      return 'Meta media fetch failed: Meta was unable to download the header image URL. Auto-healing CDN cache resolved this.';
+      return 'Meta media fetch failed: Meta could not download the header media (image/video) URL in time, or the media format was rejected. Click 1-Click Resend or upload the MP4 directly in Broadcast Engine.';
     }
     if (errStr.includes('132012') || errStr.toLowerCase().includes('parameter format')) {
       return 'Parameter format mismatch (#132012): Header media type (Video/Image/Document) or template variables did not match the created template in Meta.';
@@ -1429,6 +1439,9 @@ export default function DeveloperCampaignHQ() {
         campHeaderMediaId
       );
 
+      // Pre-warm /api/media cache once before recipient #1 so Meta doesn't time out fetching on cold cache
+      await warmMediaCacheIfNeeded(resolvedHeaderMedia?.link || resolvedImgUrl);
+
       for (let i = 0; i < recipients.length; i++) {
         const r = recipients[i];
         setBroadcastProgress({
@@ -1552,6 +1565,8 @@ export default function DeveloperCampaignHQ() {
     let recoveredCount = 0;
     const template = templates.find((t) => t.id === camp.templateId || t.name === camp.templateName);
     const { headerImageUrl: resolvedImgUrl, headerMedia: resolvedHeaderMedia } = resolveTemplateHeaderMedia(template);
+
+    await warmMediaCacheIfNeeded(resolvedHeaderMedia?.link || resolvedImgUrl);
 
     const bodyComp = template?.components?.find((c) => c.type === 'BODY');
     const varMatches = (bodyComp?.text || '').match(/\{\{\d+\}\}/g) || [];
