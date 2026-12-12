@@ -40,10 +40,24 @@ export async function GET(req: NextRequest) {
         const mediaHandle = headerComp?.example?.header_handle?.[0];
         if (mediaHandle && /^https?:\/\//i.test(mediaHandle)) {
           try {
+            // Check size first with HEAD so files >4MB redirect instead of hitting Vercel's 4.5MB serverless body limit
+            const headRes = await fetch(mediaHandle, { method: 'HEAD' }).catch(() => null);
+            const contentLength = Number(headRes?.headers.get('content-length') || 0);
+            if (contentLength > 4 * 1024 * 1024) {
+              return NextResponse.redirect(mediaHandle, 307);
+            }
+
             const fetchRes = await fetch(mediaHandle);
             if (fetchRes.ok) {
+              const streamLength = Number(fetchRes.headers.get('content-length') || 0);
+              if (streamLength > 4 * 1024 * 1024) {
+                return NextResponse.redirect(mediaHandle, 307);
+              }
               const arrayBuf = await fetchRes.arrayBuffer();
               const buf = Buffer.from(arrayBuf);
+              if (buf.length > 4 * 1024 * 1024) {
+                return NextResponse.redirect(mediaHandle, 307);
+              }
               const defaultMime =
                 headerComp?.format === 'VIDEO'
                   ? 'video/mp4'
@@ -52,16 +66,13 @@ export async function GET(req: NextRequest) {
                   : 'image/png';
               const mimeType = fetchRes.headers.get('content-type')?.split(';')[0] || defaultMime;
 
-              // Only cache into Supabase JSONB when <= 4MB to avoid row-size limits on videos
-              if (buf.length <= 4 * 1024 * 1024) {
-                const b64 = `data:${mimeType};base64,${buf.toString('base64')}`;
-                await supabase.from('meta_credentials').upsert({
-                  id,
-                  status: 'active',
-                  phone_details: { data: b64, mimeType, createdAt: new Date().toISOString() },
-                  updated_at: new Date().toISOString(),
-                });
-              }
+              const b64 = `data:${mimeType};base64,${buf.toString('base64')}`;
+              await supabase.from('meta_credentials').upsert({
+                id,
+                status: 'active',
+                phone_details: { data: b64, mimeType, createdAt: new Date().toISOString() },
+                updated_at: new Date().toISOString(),
+              });
 
               return new NextResponse(buf, {
                 status: 200,

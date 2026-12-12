@@ -243,7 +243,11 @@ export async function POST(request: NextRequest) {
                 rMatch.errorCode = undefined;
               } else if (status === 'failed') {
                 rMatch.status = 'failed';
-                rMatch.error = error ? `Meta Error ${error.code}: ${error.message}` : 'Meta delivery failed';
+                const errDetails = error?.error_data?.details;
+                const errText = error
+                  ? `Meta Error ${error.code}: ${error.message}${errDetails && !error.message?.includes(errDetails) ? ` (${errDetails})` : ''}`
+                  : 'Meta delivery failed';
+                rMatch.error = errText;
                 rMatch.errorCode = error ? String(error.code) : undefined;
               } else if (status === 'read') {
                 rMatch.status = 'read';

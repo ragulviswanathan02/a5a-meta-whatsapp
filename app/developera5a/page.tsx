@@ -427,7 +427,7 @@ export default function DeveloperCampaignHQ() {
   const explainMetaError = (errStr?: string) => {
     if (!errStr) return 'Unknown error occurred during delivery.';
     if (errStr.includes('131053') || errStr.toLowerCase().includes('media upload error')) {
-      return 'Meta media fetch failed: Meta could not download the header media (image/video) URL in time, or the media format was rejected. Click 1-Click Resend or upload the MP4 directly in Broadcast Engine.';
+      return 'Meta rejected the header media (#131053): for videos, Meta Cloud API requires MP4 (H.264/AAC) strictly under 16 MB. Compress under 16 MB and upload via "Upload MP4 to Meta" in Broadcast Engine.';
     }
     if (errStr.includes('132012') || errStr.toLowerCase().includes('parameter format')) {
       return 'Parameter format mismatch (#132012): Header media type (Video/Image/Document) or template variables did not match the created template in Meta.';
@@ -2008,8 +2008,8 @@ export default function DeveloperCampaignHQ() {
                                     {campHeaderMediaId
                                       ? '✅ Using Meta-hosted Media ID — fastest & most reliable delivery (no external URL fetch needed).'
                                       : campHeaderMediaUrl
-                                      ? '🔗 Using custom public media URL for this broadcast.'
-                                      : 'ℹ️ If left empty, the app uses the synced Meta template sample video URL. Upload your MP4 above if Meta sample links expire.'}
+                                      ? '🔗 Using custom public media URL for this broadcast (must be MP4 H.264/AAC ≤ 16MB).'
+                                      : '⚠️ Meta Cloud API strictly requires videos to be MP4 (H.264/AAC) under 16 MB. If your template sample video is >16 MB or fails with #131053, compress it under 16 MB and click "Upload MP4 to Meta (≤16MB)" above.'}
                                   </div>
                                 </div>
                               );
