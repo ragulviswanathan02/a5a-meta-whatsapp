@@ -35,6 +35,7 @@ import {
   ExternalLink,
   PlusCircle,
   Image as ImageIcon,
+  Video as VideoIcon,
   FileSpreadsheet,
   Info,
   X
@@ -73,7 +74,9 @@ import {
   testMetaConnection, 
   submitTemplateToMeta, 
   sendWhatsAppTemplateMessage,
-  fetchTemplatesFromMeta 
+  fetchTemplatesFromMeta,
+  uploadMediaToMeta,
+  HeaderMediaParam
 } from '@/lib/meta-client';
 import { isPortalAuthenticated, logoutPortal, useInactivityTracker } from '@/lib/auth';
 import { 
@@ -139,12 +142,54 @@ export default function DeveloperCampaignHQ() {
   const [tmplName, setTmplName] = useState('');
   const [tmplCategory, setTmplCategory] = useState<'MARKETING' | 'UTILITY' | 'AUTHENTICATION'>('MARKETING');
   const [tmplLanguage, setTmplLanguage] = useState('en_US');
-  const [headerType, setHeaderType] = useState<'TEXT' | 'IMAGE' | 'NONE'>('TEXT');
+  const [headerType, setHeaderType] = useState<'TEXT' | 'IMAGE' | 'VIDEO' | 'NONE'>('TEXT');
   const [headerText, setHeaderText] = useState('Exclusive Privilege for {{1}}');
   const [headerImageUrl, setHeaderImageUrl] = useState('https://a5automation.com/wp-content/uploads/2026/04/A5A-Automation-Industrial-Training-logo.png');
+  const [headerVideoUrl, setHeaderVideoUrl] = useState('');
   const [uploadingImage, setUploadingImage] = useState(false);
   const [uploadedFileName, setUploadedFileName] = useState('');
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const videoFileInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  const handleVideoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.size > 4 * 1024 * 1024) {
+      alert('Direct hosting in Template Studio supports videos up to 4MB. For larger videos (up to 16MB), paste a public .mp4 URL or upload directly to Meta in the Broadcast Engine.');
+      return;
+    }
+
+    setUploadingImage(true);
+    setUploadedFileName(file.name);
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const base64 = reader.result as string;
+      setHeaderVideoUrl(base64);
+
+      try {
+        const res = await fetch('/api/media', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            data: base64,
+            mimeType: file.type || 'video/mp4',
+            fileName: file.name,
+          }),
+        });
+        const data = await res.json();
+        if (data.success && data.url) {
+          setHeaderVideoUrl(data.url);
+        }
+      } catch (err) {
+        console.warn('Video upload failed:', err);
+      } finally {
+        setUploadingImage(false);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -228,6 +273,127 @@ export default function DeveloperCampaignHQ() {
   // New Campaign state
   const [newCampName, setNewCampName] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [campHeaderMediaUrl, setCampHeaderMediaUrl] = useState('');
+  const [campHeaderMediaId, setCampHeaderMediaId] = useState('');
+  const [uploadingCampMedia, setUploadingCampMedia] = useState(false);
+  const [campMediaFileName, setCampMediaFileName] = useState('');
+  const campMediaInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  const handleSelectCampaignTemplate = (tmplId: string) => {
+    setSelectedTemplateId(tmplId);
+    const tmpl = templates.find((t) => t.id === tmplId);
+    setCampHeaderMediaId(tmpl?.sampleVariables?._headerMediaId || '');
+    setCampHeaderMediaUrl(tmpl?.sampleVariables?._headerMediaUrl || '');
+    setCampMediaFileName(tmpl?.sampleVariables?._headerMediaName || '');
+  };
+
+  const handleCampaignVideoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.size > 16 * 1024 * 1024) {
+      alert('Meta WhatsApp Cloud API supports videos up to 16MB.');
+      return;
+    }
+
+    if (!creds.phoneNumberId || !creds.accessToken) {
+      alert('Please connect your Meta Phone Number ID & Access Token in the Meta API tab before uploading media to Meta.');
+      return;
+    }
+
+    setUploadingCampMedia(true);
+    try {
+      const uploadRes = await uploadMediaToMeta(creds, file);
+      if (!uploadRes.success || !uploadRes.mediaId) {
+        alert(`Meta video upload failed: ${uploadRes.error || 'Unknown error'}`);
+        return;
+      }
+
+      setCampHeaderMediaId(uploadRes.mediaId);
+      setCampHeaderMediaUrl('');
+      setCampMediaFileName(file.name);
+
+      // Persist onto the selected template so 1-Click Resend also uses this Meta Media ID
+      const tmpl = templates.find((t) => t.id === selectedTemplateId);
+      if (tmpl) {
+        const updatedTmpl: WhatsAppTemplate = {
+          ...tmpl,
+          sampleVariables: {
+            ...(tmpl.sampleVariables || {}),
+            _headerMediaId: uploadRes.mediaId,
+            _headerMediaName: file.name,
+            _headerMediaUrl: '',
+          },
+        };
+        const updatedList = templates.map((t) => (t.id === tmpl.id ? updatedTmpl : t));
+        setTemplates(updatedList);
+        saveStoredTemplates(updatedList);
+        await dbUpsertTemplate(updatedTmpl);
+      }
+    } finally {
+      setUploadingCampMedia(false);
+      if (campMediaInputRef.current) campMediaInputRef.current.value = '';
+    }
+  };
+
+  /**
+   * Resolves header media parameters for IMAGE, VIDEO, and DOCUMENT templates.
+   * Preserves existing IMAGE template behavior while adding full VIDEO/DOCUMENT support.
+   */
+  const resolveTemplateHeaderMedia = (
+    template?: WhatsAppTemplate,
+    overrideUrl?: string,
+    overrideMediaId?: string
+  ): { headerImageUrl?: string; headerMedia?: HeaderMediaParam } => {
+    if (!template) return {};
+    const headerComp = template.components?.find((c) => c.type === 'HEADER');
+    if (!headerComp) return {};
+
+    if (headerComp.format === 'IMAGE') {
+      const savedId = overrideMediaId?.trim() || template.sampleVariables?._headerMediaId;
+      if (savedId) {
+        return { headerMedia: { type: 'image', id: savedId } };
+      }
+      const savedUrl = overrideUrl?.trim() || template.sampleVariables?._headerMediaUrl;
+      if (savedUrl) {
+        return { headerImageUrl: savedUrl };
+      }
+      const handle = headerComp.example?.header_handle?.[0];
+      let headerImgUrl: string;
+      if (handle && !handle.includes('scontent.whatsapp.net') && !handle.startsWith('4:')) {
+        headerImgUrl = handle;
+      } else if (template.name === 'a5a_campaign_1' || template.id === '1656740342749388') {
+        headerImgUrl = 'https://leads.a5automation.com/api/media?id=tmpl_media_1656740342749388';
+      } else {
+        headerImgUrl = `https://leads.a5automation.com/api/media?id=tmpl_media_${template.id}`;
+      }
+      return { headerImageUrl: headerImgUrl };
+    }
+
+    if (headerComp.format === 'VIDEO' || headerComp.format === 'DOCUMENT') {
+      const mediaType = headerComp.format === 'VIDEO' ? 'video' : 'document';
+      const savedId = overrideMediaId?.trim() || template.sampleVariables?._headerMediaId;
+      if (savedId) {
+        return { headerMedia: { type: mediaType, id: savedId } };
+      }
+      const savedUrl = overrideUrl?.trim() || template.sampleVariables?._headerMediaUrl;
+      if (savedUrl) {
+        return { headerMedia: { type: mediaType, link: savedUrl } };
+      }
+      const handle = headerComp.example?.header_handle?.[0];
+      if (handle && /^https?:\/\//i.test(handle) && !handle.includes('scontent.whatsapp.net')) {
+        return { headerMedia: { type: mediaType, link: handle } };
+      }
+      return {
+        headerMedia: {
+          type: mediaType,
+          link: `https://leads.a5automation.com/api/media?id=tmpl_media_${template.id}`,
+        },
+      };
+    }
+
+    return {};
+  };
   const [audienceMode, setAudienceMode] = useState<'group' | 'custom'>('custom');
   const [targetGroupId, setTargetGroupId] = useState('');
   const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
@@ -252,6 +418,9 @@ export default function DeveloperCampaignHQ() {
     if (!errStr) return 'Unknown error occurred during delivery.';
     if (errStr.includes('131053') || errStr.toLowerCase().includes('media upload error')) {
       return 'Meta media fetch failed: Meta was unable to download the header image URL. Auto-healing CDN cache resolved this.';
+    }
+    if (errStr.includes('132012') || errStr.toLowerCase().includes('parameter format')) {
+      return 'Parameter format mismatch (#132012): Header media type (Video/Image/Document) or template variables did not match the created template in Meta.';
     }
     if (errStr.includes('132000') || errStr.toLowerCase().includes('number of parameters')) {
       return 'Parameter mismatch: template expected static text with 0 variables, but parameters were supplied.';
@@ -929,6 +1098,14 @@ export default function DeveloperCampaignHQ() {
           header_handle: [headerImageUrl.trim() || 'https://a5automation.com/wp-content/uploads/2026/04/A5A-Automation-Industrial-Training-logo.png'],
         },
       });
+    } else if (headerType === 'VIDEO' && headerVideoUrl.trim()) {
+      components.push({
+        type: 'HEADER',
+        format: 'VIDEO',
+        example: {
+          header_handle: [headerVideoUrl.trim()],
+        },
+      });
     }
 
     // Body example
@@ -984,7 +1161,10 @@ export default function DeveloperCampaignHQ() {
       category: tmplCategory,
       language: tmplLanguage,
       status: (creds.wabaId && creds.accessToken) ? 'PENDING' : 'DRAFT',
-      sampleVariables: sampleVars,
+      sampleVariables: {
+        ...sampleVars,
+        ...(headerType === 'VIDEO' && headerVideoUrl.trim() ? { _headerMediaUrl: headerVideoUrl.trim() } : {}),
+      },
       components,
       createdAt: new Date().toISOString(),
     };
@@ -1044,6 +1224,10 @@ export default function DeveloperCampaignHQ() {
         setHeaderType('IMAGE');
         const imgUrl = headerComp.example?.header_handle?.[0];
         if (imgUrl) setHeaderImageUrl(imgUrl);
+      } else if (headerComp.format === 'VIDEO') {
+        setHeaderType('VIDEO');
+        const vidUrl = t.sampleVariables?._headerMediaUrl || headerComp.example?.header_handle?.[0] || '';
+        setHeaderVideoUrl(vidUrl);
       } else {
         setHeaderType('TEXT');
         setHeaderText(headerComp.text || '');
@@ -1095,25 +1279,30 @@ export default function DeveloperCampaignHQ() {
     try {
       const metaTmpls = await fetchTemplatesFromMeta(creds);
       if (Array.isArray(metaTmpls)) {
-        const syncedList: WhatsAppTemplate[] = metaTmpls.map((mt: any) => ({
-          id: mt.id || `tmpl-${mt.name}`,
-          name: mt.name,
-          category: mt.category || 'UTILITY',
-          language: mt.language || 'en_US',
-          status: mt.status || 'APPROVED',
-          rejectionReason: mt.rejected_reason || undefined,
-          components: mt.components || [],
-          sampleVariables: {},
-          createdAt: new Date().toISOString(),
-        }));
+        const syncedList: WhatsAppTemplate[] = metaTmpls.map((mt: any) => {
+          const existing = templates.find((t) => t.id === mt.id || t.name === mt.name);
+          return {
+            id: mt.id || `tmpl-${mt.name}`,
+            name: mt.name,
+            category: mt.category || 'UTILITY',
+            language: mt.language || 'en_US',
+            status: mt.status || 'APPROVED',
+            rejectionReason: mt.rejected_reason || undefined,
+            components: mt.components || [],
+            sampleVariables: existing?.sampleVariables || {},
+            createdAt: existing?.createdAt || new Date().toISOString(),
+          };
+        });
 
         setTemplates(syncedList);
         saveStoredTemplates(syncedList);
         for (const st of syncedList) {
           await dbUpsertTemplate(st);
-          // Automatically pre-cache header image so broadcasts never experience media 404s
-          const hasImageHeader = st.components?.some((c) => c.type === 'HEADER' && c.format === 'IMAGE');
-          if (hasImageHeader && st.id) {
+          // Automatically pre-cache header image/video so broadcasts never experience media 404s
+          const hasMediaHeader = st.components?.some(
+            (c) => c.type === 'HEADER' && (c.format === 'IMAGE' || c.format === 'VIDEO')
+          );
+          if (hasMediaHeader && st.id) {
             fetch(`/api/media?id=tmpl_media_${st.id}`).catch(() => {});
           }
         }
@@ -1217,19 +1406,28 @@ export default function DeveloperCampaignHQ() {
 
     // If Meta creds are active, broadcast to real numbers
     if (creds.phoneNumberId && creds.accessToken && template) {
-      const imgHeader = template.components?.find((c) => c.type === 'HEADER' && c.format === 'IMAGE');
-      let headerImgUrl: string | undefined = undefined;
-      if (imgHeader) {
-        const handle = imgHeader?.example?.header_handle?.[0];
-        // If handle is already a direct public link, use it directly
-        if (handle && !handle.includes('scontent.whatsapp.net')) {
-          headerImgUrl = handle;
-        } else if (template.name === 'a5a_campaign_1' || template.id === '1656740342749388') {
-          headerImgUrl = 'https://leads.a5automation.com/api/media?id=tmpl_media_1656740342749388';
-        } else {
-          headerImgUrl = `https://leads.a5automation.com/api/media?id=tmpl_media_${template.id}`;
-        }
+      // Persist any custom header media URL/ID supplied in the launcher so Resend Hub reuses it too
+      if (campHeaderMediaUrl.trim() || campHeaderMediaId.trim()) {
+        const updatedTmpl: WhatsAppTemplate = {
+          ...template,
+          sampleVariables: {
+            ...(template.sampleVariables || {}),
+            ...(campHeaderMediaId.trim() ? { _headerMediaId: campHeaderMediaId.trim() } : {}),
+            ...(campHeaderMediaUrl.trim() ? { _headerMediaUrl: campHeaderMediaUrl.trim(), _headerMediaId: '' } : {}),
+            ...(campMediaFileName ? { _headerMediaName: campMediaFileName } : {}),
+          },
+        };
+        const updatedTmpls = templates.map((t) => (t.id === template.id ? updatedTmpl : t));
+        setTemplates(updatedTmpls);
+        saveStoredTemplates(updatedTmpls);
+        dbUpsertTemplate(updatedTmpl);
       }
+
+      const { headerImageUrl: resolvedImgUrl, headerMedia: resolvedHeaderMedia } = resolveTemplateHeaderMedia(
+        template,
+        campHeaderMediaUrl,
+        campHeaderMediaId
+      );
 
       for (let i = 0; i < recipients.length; i++) {
         const r = recipients[i];
@@ -1260,7 +1458,8 @@ export default function DeveloperCampaignHQ() {
             template.name,
             template.language || 'en',
             paramsToSend,
-            headerImgUrl
+            resolvedImgUrl,
+            resolvedHeaderMedia
           );
           if (res.success) {
             r.status = 'sent';
@@ -1352,11 +1551,7 @@ export default function DeveloperCampaignHQ() {
 
     let recoveredCount = 0;
     const template = templates.find((t) => t.id === camp.templateId || t.name === camp.templateName);
-    const hasHeaderImage = template?.components?.some((c) => c.type === 'HEADER' && c.format === 'IMAGE');
-    let headerImgUrl: string | undefined = undefined;
-    if (hasHeaderImage) {
-      headerImgUrl = `https://leads.a5automation.com/api/media?id=tmpl_media_${template?.id || ''}`;
-    }
+    const { headerImageUrl: resolvedImgUrl, headerMedia: resolvedHeaderMedia } = resolveTemplateHeaderMedia(template);
 
     const bodyComp = template?.components?.find((c) => c.type === 'BODY');
     const varMatches = (bodyComp?.text || '').match(/\{\{\d+\}\}/g) || [];
@@ -1390,7 +1585,8 @@ export default function DeveloperCampaignHQ() {
           template?.name || camp.templateName,
           template?.language || 'en',
           paramsToSend,
-          headerImgUrl
+          resolvedImgUrl,
+          resolvedHeaderMedia
         );
 
         if (res.success) {
@@ -1648,7 +1844,7 @@ export default function DeveloperCampaignHQ() {
                     <select
                       className="form-select"
                       value={selectedTemplateId}
-                      onChange={(e) => setSelectedTemplateId(e.target.value)}
+                      onChange={(e) => handleSelectCampaignTemplate(e.target.value)}
                       style={{
                         borderColor: !selectedTemplateId ? '#f59e0b' : '#10b981',
                         backgroundColor: !selectedTemplateId ? '#fffbeb' : '#ffffff',
@@ -1718,6 +1914,91 @@ export default function DeveloperCampaignHQ() {
                                 ℹ️ Note: <strong>{sel.name}</strong> is currently a <strong>{sel.status === 'DRAFT' ? 'Local Draft' : 'Pending Meta Review'}</strong>. Real WhatsApp broadcasts will deliver live once approved by Meta.
                               </div>
                             )}
+                            {(() => {
+                              const mediaHdr = sel.components?.find(
+                                (c) => c.type === 'HEADER' && (c.format === 'VIDEO' || c.format === 'DOCUMENT')
+                              );
+                              if (!mediaHdr) return null;
+                              const isVideo = mediaHdr.format === 'VIDEO';
+                              return (
+                                <div style={{
+                                  marginTop: '10px',
+                                  padding: '12px 14px',
+                                  borderRadius: '10px',
+                                  background: '#eff6ff',
+                                  border: '1px solid #bfdbfe',
+                                  fontSize: '0.78rem',
+                                  color: '#1e3a8a',
+                                }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700 }}>
+                                      <VideoIcon size={15} color="#2563eb" />
+                                      <span>{isVideo ? 'Video Header Attachment (Required by Meta)' : 'Document Header Attachment (Required by Meta)'}</span>
+                                    </div>
+                                    {campHeaderMediaId && (
+                                      <span style={{ background: '#dcfce7', color: '#166534', padding: '2px 8px', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 700 }}>
+                                        ✓ Uploaded to Meta ({campMediaFileName || `ID: ${campHeaderMediaId}`})
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <input
+                                    type="file"
+                                    ref={campMediaInputRef}
+                                    accept={isVideo ? 'video/mp4,video/3gpp' : 'application/pdf'}
+                                    onChange={handleCampaignVideoUpload}
+                                    style={{ display: 'none' }}
+                                  />
+
+                                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                                    <button
+                                      type="button"
+                                      onClick={() => campMediaInputRef.current?.click()}
+                                      disabled={uploadingCampMedia}
+                                      className="btn btn-sm btn-primary"
+                                      style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap' }}
+                                    >
+                                      <Upload size={13} />
+                                      <span>{uploadingCampMedia ? 'Uploading to Meta...' : isVideo ? 'Upload MP4 to Meta (≤16MB)' : 'Upload PDF to Meta'}</span>
+                                    </button>
+                                    <input
+                                      type="url"
+                                      className="form-input"
+                                      placeholder={isVideo ? 'Or paste public MP4 URL (https://.../video.mp4)' : 'Or paste public PDF URL'}
+                                      value={campHeaderMediaUrl}
+                                      onChange={(e) => {
+                                        setCampHeaderMediaUrl(e.target.value);
+                                        if (e.target.value.trim()) setCampHeaderMediaId('');
+                                      }}
+                                      style={{ flex: 1, minWidth: '220px', padding: '6px 10px', fontSize: '0.78rem' }}
+                                    />
+                                    {(campHeaderMediaId || campHeaderMediaUrl) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setCampHeaderMediaId('');
+                                          setCampHeaderMediaUrl('');
+                                          setCampMediaFileName('');
+                                        }}
+                                        className="btn btn-secondary btn-sm"
+                                        title="Clear custom media"
+                                        style={{ padding: '6px 8px' }}
+                                      >
+                                        <X size={13} />
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  <div style={{ fontSize: '0.72rem', color: '#3b82f6', marginTop: '6px', lineHeight: '1.4' }}>
+                                    {campHeaderMediaId
+                                      ? '✅ Using Meta-hosted Media ID — fastest & most reliable delivery (no external URL fetch needed).'
+                                      : campHeaderMediaUrl
+                                      ? '🔗 Using custom public media URL for this broadcast.'
+                                      : 'ℹ️ If left empty, the app uses the synced Meta template sample video URL. Upload your MP4 above if Meta sample links expire.'}
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
                         );
                       })()
@@ -2869,6 +3150,15 @@ export default function DeveloperCampaignHQ() {
                       </button>
                       <button
                         type="button"
+                        onClick={() => setHeaderType('VIDEO')}
+                        className={`btn btn-sm ${headerType === 'VIDEO' ? 'btn-primary' : 'btn-secondary'}`}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                      >
+                        <VideoIcon size={13} />
+                        Video Header
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setHeaderType('NONE')}
                         className={`btn btn-sm ${headerType === 'NONE' ? 'btn-primary' : 'btn-secondary'}`}
                       >
@@ -3003,6 +3293,65 @@ export default function DeveloperCampaignHQ() {
                       <div style={{ fontSize: '0.71rem', color: '#059669', marginTop: '8px' }}>
                         💡 Any image selected from your computer is automatically hosted and previewed live on the phone mockup!
                       </div>
+                    </div>
+                  )}
+
+                  {headerType === 'VIDEO' && (
+                    <div style={{
+                      background: '#f8fafc',
+                      padding: '14px',
+                      borderRadius: '12px',
+                      border: '1px solid #e2e8f0',
+                      marginTop: '4px'
+                    }}>
+                      <input
+                        type="file"
+                        ref={videoFileInputRef}
+                        accept="video/mp4,video/3gpp"
+                        onChange={handleVideoFileUpload}
+                        style={{ display: 'none' }}
+                      />
+
+                      <div style={{
+                        border: '2px dashed #cbd5e1',
+                        borderRadius: '10px',
+                        padding: '16px',
+                        textAlign: 'center',
+                        background: '#ffffff',
+                        marginBottom: '12px',
+                        cursor: 'pointer',
+                      }}
+                      onClick={() => videoFileInputRef.current?.click()}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
+                          <div style={{
+                            width: '40px',
+                            height: '40px',
+                            borderRadius: '50%',
+                            background: '#eff6ff',
+                            color: '#2563eb',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center'
+                          }}>
+                            <VideoIcon size={20} />
+                          </div>
+                          <div style={{ fontWeight: 700, fontSize: '0.86rem', color: '#1e293b' }}>
+                            {uploadingImage ? 'Uploading & Preparing Video...' : 'Click to Upload MP4 Video (≤4MB) or Paste URL Below'}
+                          </div>
+                          <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
+                            Supports MP4 (H.264 / AAC). For larger videos (up to 16MB), upload in Broadcast Engine or paste a public MP4 link.
+                          </div>
+                        </div>
+                      </div>
+
+                      <input
+                        type="url"
+                        className="form-input"
+                        placeholder="https://example.com/workshop-promo.mp4"
+                        value={headerVideoUrl}
+                        onChange={(e) => setHeaderVideoUrl(e.target.value)}
+                      />
                     </div>
                   )}
                 </div>
@@ -3263,6 +3612,34 @@ export default function DeveloperCampaignHQ() {
                       </div>
                     )}
 
+                    {headerType === 'VIDEO' && (
+                      <div style={{
+                        margin: '-8px -12px 10px -12px',
+                        borderRadius: '10px 10px 0 0',
+                        overflow: 'hidden',
+                        maxHeight: '150px',
+                        background: '#0f172a',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderBottom: '1px solid #e2e8f0'
+                      }}>
+                        {headerVideoUrl ? (
+                          <video
+                            src={headerVideoUrl}
+                            controls
+                            muted
+                            style={{ width: '100%', maxHeight: '150px', display: 'block' }}
+                          />
+                        ) : (
+                          <div style={{ padding: '24px', color: '#94a3b8', fontSize: '0.76rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <VideoIcon size={16} />
+                            <span>Video Header Attached</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {previewHeader && (
                       <div className="wa-message-header">{previewHeader}</div>
                     )}
@@ -3412,11 +3789,19 @@ export default function DeveloperCampaignHQ() {
                               fontSize: '0.72rem',
                               padding: '3px 8px',
                               borderRadius: '6px',
-                              background: headerFormat === 'IMAGE' ? '#ecfdf5' : '#f1f5f9',
-                              color: headerFormat === 'IMAGE' ? '#059669' : '#64748b',
+                              background: headerFormat === 'IMAGE' ? '#ecfdf5' : headerFormat === 'VIDEO' ? '#eff6ff' : '#f1f5f9',
+                              color: headerFormat === 'IMAGE' ? '#059669' : headerFormat === 'VIDEO' ? '#2563eb' : '#64748b',
                               fontWeight: 600
                             }}>
-                              {headerFormat === 'IMAGE' ? '🖼️ Image Banner' : headerFormat === 'TEXT' ? '🔤 Text Header' : '— None'}
+                              {headerFormat === 'IMAGE'
+                                ? '🖼️ Image Banner'
+                                : headerFormat === 'VIDEO'
+                                ? '🎬 Video Header'
+                                : headerFormat === 'DOCUMENT'
+                                ? '📄 Document'
+                                : headerFormat === 'TEXT'
+                                ? '🔤 Text Header'
+                                : '— None'}
                             </span>
                           </td>
                           <td>

@@ -96,16 +96,24 @@ export async function submitTemplateToMeta(
     return c;
   });
 
-  // 2. Prepare Image header handle if required
-  const imageHeader = cleanedComponents.find((c) => c.type === 'HEADER' && c.format === 'IMAGE');
-  if (imageHeader) {
-    const rawUrl = imageHeader.example?.header_handle?.[0];
+  // 2. Prepare Media header handle (IMAGE / VIDEO / DOCUMENT) if required
+  const mediaHeader = cleanedComponents.find(
+    (c) => c.type === 'HEADER' && (c.format === 'IMAGE' || c.format === 'VIDEO' || c.format === 'DOCUMENT')
+  );
+  if (mediaHeader) {
+    const rawUrl = mediaHeader.example?.header_handle?.[0];
     if (rawUrl && !rawUrl.startsWith('4:')) {
       try {
         const imgRes = await fetch(rawUrl);
         if (imgRes.ok) {
-          const imgBuffer = Buffer.from(await imgRes.arrayBuffer());
-          const mimeType = imgRes.headers.get('content-type') || 'image/jpeg';
+          const mediaBuffer = Buffer.from(await imgRes.arrayBuffer());
+          const defaultMime =
+            mediaHeader.format === 'VIDEO'
+              ? 'video/mp4'
+              : mediaHeader.format === 'DOCUMENT'
+              ? 'application/pdf'
+              : 'image/jpeg';
+          const mimeType = imgRes.headers.get('content-type')?.split(';')[0] || defaultMime;
 
           // Get app ID from access token
           const appRes = await fetch(`${BASE_GRAPH_URL}/app?access_token=${creds.accessToken}`);
@@ -114,7 +122,7 @@ export async function submitTemplateToMeta(
 
           // Create Meta resumable upload session
           const uploadInitRes = await fetch(
-            `${BASE_GRAPH_URL}/${appId}/uploads?file_length=${imgBuffer.length}&file_type=${mimeType}&access_token=${creds.accessToken}`,
+            `${BASE_GRAPH_URL}/${appId}/uploads?file_length=${mediaBuffer.length}&file_type=${encodeURIComponent(mimeType)}&access_token=${creds.accessToken}`,
             { method: 'POST' }
           );
           const uploadInit = await uploadInitRes.json();
@@ -126,16 +134,16 @@ export async function submitTemplateToMeta(
                 Authorization: `OAuth ${creds.accessToken}`,
                 file_offset: '0',
               },
-              body: imgBuffer,
+              body: mediaBuffer,
             });
             const uploadResult = await uploadRes.json();
             if (uploadResult.h) {
-              imageHeader.example = { header_handle: [uploadResult.h] };
+              mediaHeader.example = { header_handle: [uploadResult.h] };
             }
           }
         }
       } catch (err) {
-        console.warn('Failed to upload image sample handle to Meta:', err);
+        console.warn('Failed to upload media sample handle to Meta:', err);
       }
     }
   }
@@ -186,6 +194,63 @@ export async function fetchTemplatesFromMeta(creds: MetaCredentials) {
   return resJson.data || [];
 }
 
+export interface HeaderMediaParam {
+  type: 'image' | 'video' | 'document';
+  link?: string;
+  id?: string;
+  filename?: string;
+}
+
+/**
+ * Uploads an image, video, or document directly to Meta WhatsApp Cloud Media API
+ * and returns a reusable Meta media ID (supports videos up to 16MB without hitting app server limits).
+ */
+export async function uploadMediaToMeta(
+  creds: MetaCredentials,
+  file: File
+): Promise<{ success: boolean; mediaId?: string; error?: string }> {
+  if (!creds.phoneNumberId || !creds.accessToken) {
+    return {
+      success: false,
+      error: 'Phone Number ID and Access Token are required to upload media to Meta.',
+    };
+  }
+
+  try {
+    const formData = new FormData();
+    formData.append('messaging_product', 'whatsapp');
+    formData.append('type', file.type || 'video/mp4');
+    formData.append('file', file, file.name);
+
+    const url = `${BASE_GRAPH_URL}/${creds.phoneNumberId}/media`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${creds.accessToken}`,
+      },
+      body: formData,
+    });
+
+    const resJson = await res.json();
+    if (!res.ok || resJson.error || !resJson.id) {
+      return {
+        success: false,
+        error: resJson.error?.error_user_msg || resJson.error?.message || 'Meta media upload failed.',
+      };
+    }
+
+    return {
+      success: true,
+      mediaId: resJson.id,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err.message || 'Failed to upload media to Meta.',
+    };
+  }
+}
+
 /**
  * Sends a single WhatsApp Template message
  */
@@ -195,7 +260,8 @@ export async function sendWhatsAppTemplateMessage(
   templateName: string,
   languageCode: string = 'en_US',
   bodyParameters: string[] = [],
-  headerImageUrl?: string
+  headerImageUrl?: string,
+  headerMedia?: HeaderMediaParam
 ) {
   if (!creds.phoneNumberId || !creds.accessToken) {
     throw new Error('Phone Number ID and Access Token are required to send messages.');
@@ -218,15 +284,20 @@ export async function sendWhatsAppTemplateMessage(
 
   const components: any[] = [];
 
-  if (headerImageUrl) {
+  const resolvedMedia: HeaderMediaParam | undefined =
+    headerMedia || (headerImageUrl ? { type: 'image', link: headerImageUrl } : undefined);
+
+  if (resolvedMedia && (resolvedMedia.id || resolvedMedia.link)) {
+    const mediaPayload: any = resolvedMedia.id ? { id: resolvedMedia.id } : { link: resolvedMedia.link };
+    if (resolvedMedia.type === 'document' && resolvedMedia.filename) {
+      mediaPayload.filename = resolvedMedia.filename;
+    }
     components.push({
       type: 'header',
       parameters: [
         {
-          type: 'image',
-          image: {
-            link: headerImageUrl,
-          },
+          type: resolvedMedia.type,
+          [resolvedMedia.type]: mediaPayload,
         },
       ],
     });
@@ -258,9 +329,11 @@ export async function sendWhatsAppTemplateMessage(
 
   const resJson = await res.json();
   if (!res.ok || resJson.error) {
+    const baseMsg = resJson.error?.message || 'Failed to send WhatsApp message.';
+    const details = resJson.error?.error_data?.details;
     return {
       success: false,
-      error: resJson.error?.message || 'Failed to send WhatsApp message.',
+      error: details && !baseMsg.includes(details) ? `${baseMsg} (${details})` : baseMsg,
       code: resJson.error?.code || 'UNKNOWN_ERROR',
     };
   }

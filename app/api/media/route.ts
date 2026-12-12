@@ -20,6 +20,7 @@ export async function GET(req: NextRequest) {
 
     if (error || !data?.phone_details?.data) {
       // Dynamic Fallback 1: If requesting tmpl_media_XXX, fetch and cache from template in Supabase
+      let isNonImageTemplate = false;
       if (id.startsWith('tmpl_media_')) {
         const tmplId = id.replace('tmpl_media_', '');
         const { data: tmplData } = await supabase
@@ -28,25 +29,44 @@ export async function GET(req: NextRequest) {
           .eq('id', tmplId)
           .single();
 
-        const imgHandle = tmplData?.components?.find((c: any) => c.type === 'HEADER' && c.format === 'IMAGE')?.example?.header_handle?.[0];
-        if (imgHandle) {
+        const headerComp = tmplData?.components?.find(
+          (c: any) =>
+            c.type === 'HEADER' &&
+            (c.format === 'IMAGE' || c.format === 'VIDEO' || c.format === 'DOCUMENT')
+        );
+        if (headerComp && headerComp.format !== 'IMAGE') {
+          isNonImageTemplate = true;
+        }
+        const mediaHandle = headerComp?.example?.header_handle?.[0];
+        if (mediaHandle && /^https?:\/\//i.test(mediaHandle)) {
           try {
-            const fetchRes = await fetch(imgHandle);
+            const fetchRes = await fetch(mediaHandle);
             if (fetchRes.ok) {
               const arrayBuf = await fetchRes.arrayBuffer();
               const buf = Buffer.from(arrayBuf);
-              const b64 = `data:image/png;base64,${buf.toString('base64')}`;
-              // Cache into meta_credentials
-              await supabase.from('meta_credentials').upsert({
-                id,
-                status: 'active',
-                phone_details: { data: b64, mimeType: 'image/png', createdAt: new Date().toISOString() },
-                updated_at: new Date().toISOString(),
-              });
+              const defaultMime =
+                headerComp?.format === 'VIDEO'
+                  ? 'video/mp4'
+                  : headerComp?.format === 'DOCUMENT'
+                  ? 'application/pdf'
+                  : 'image/png';
+              const mimeType = fetchRes.headers.get('content-type')?.split(';')[0] || defaultMime;
+
+              // Only cache into Supabase JSONB when <= 4MB to avoid row-size limits on videos
+              if (buf.length <= 4 * 1024 * 1024) {
+                const b64 = `data:${mimeType};base64,${buf.toString('base64')}`;
+                await supabase.from('meta_credentials').upsert({
+                  id,
+                  status: 'active',
+                  phone_details: { data: b64, mimeType, createdAt: new Date().toISOString() },
+                  updated_at: new Date().toISOString(),
+                });
+              }
+
               return new NextResponse(buf, {
                 status: 200,
                 headers: {
-                  'Content-Type': 'image/png',
+                  'Content-Type': mimeType,
                   'Cache-Control': 'public, max-age=31536000, immutable',
                   'Content-Length': buf.length.toString(),
                 },
@@ -58,31 +78,33 @@ export async function GET(req: NextRequest) {
         }
       }
 
-      // Dynamic Fallback 2: Serve default active A5 Automation poster tmpl_media_1656740342749388
-      const { data: defMedia } = await supabase
-        .from('meta_credentials')
-        .select('phone_details')
-        .eq('id', 'tmpl_media_1656740342749388')
-        .single();
+      // Dynamic Fallback 2: Serve default active A5 Automation poster ONLY for image templates (never for video/document)
+      if (!isNonImageTemplate) {
+        const { data: defMedia } = await supabase
+          .from('meta_credentials')
+          .select('phone_details')
+          .eq('id', 'tmpl_media_1656740342749388')
+          .single();
 
-      if (defMedia?.phone_details?.data) {
-        const cleanBase64 = defMedia.phone_details.data.replace(/^data:image\/\w+;base64,/, '');
-        const buffer = Buffer.from(cleanBase64, 'base64');
-        return new NextResponse(buffer, {
-          status: 200,
-          headers: {
-            'Content-Type': 'image/png',
-            'Cache-Control': 'public, max-age=31536000, immutable',
-            'Content-Length': buffer.length.toString(),
-          },
-        });
+        if (defMedia?.phone_details?.data) {
+          const cleanBase64 = defMedia.phone_details.data.replace(/^data:[^;]+;base64,/, '');
+          const buffer = Buffer.from(cleanBase64, 'base64');
+          return new NextResponse(buffer, {
+            status: 200,
+            headers: {
+              'Content-Type': defMedia.phone_details.mimeType || 'image/png',
+              'Cache-Control': 'public, max-age=31536000, immutable',
+              'Content-Length': buffer.length.toString(),
+            },
+          });
+        }
       }
 
-      return new NextResponse('Image not found', { status: 404 });
+      return new NextResponse('Media not found', { status: 404 });
     }
 
     const { data: base64Data, mimeType } = data.phone_details;
-    const cleanBase64 = base64Data.replace(/^data:image\/\w+;base64,/, '');
+    const cleanBase64 = base64Data.replace(/^data:[^;]+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
 
     return new NextResponse(buffer, {
